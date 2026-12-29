@@ -8,7 +8,7 @@ import ssl
 import sys
 import time
 
-import aiohttp  # pylint: disable=missing-manifest-dependency
+import aiohttp
 
 _logger = logging.getLogger(__name__)
 
@@ -36,9 +36,10 @@ class KardexProxyProtocol(asyncio.Protocol):
 
     def eof_received(self):
         _logger.info("Proxy: received EOF")
-        if self.buffer[-1] != b"\n":
+        if not self.buffer.endswith(b"\n"):
             # bad format -> close
             self.transport.close()
+            return
         data = (
             self.buffer.replace(b"\r\n", b"\n")
             .replace(b"\n", b"\r\n")
@@ -66,7 +67,7 @@ class ReconnectingTCPClientProtocol(asyncio.Protocol):
 
     def __init__(self, *args, loop=None, **kwargs):
         if loop is None:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
         self._loop = loop
         self._args = args
         self._kwargs = kwargs
@@ -108,7 +109,7 @@ class ReconnectingTCPClientProtocol(asyncio.Protocol):
             await self._loop.create_connection(
                 lambda: self, *self._args, **self._kwargs
             )
-        except Exception as exc:
+        except (OSError, asyncio.TimeoutError) as exc:
             self._loop.call_soon(self.connection_failed, exc)
         else:
             self._delay = self.initial_delay
@@ -154,7 +155,7 @@ class KardexClientProtocol(ReconnectingTCPClientProtocol):
         await asyncio.sleep(self.initial_keepalive_delay)
         while True:
             t = int(time.time())
-            msg = "61|ping%d|SH1-1|0|0||||||||\r\n" % t
+            msg = f"61|ping{t}|SH1-1|0|0||||||||\r\n"
             await self.send_message(msg)
             await asyncio.sleep(self.keepalive_delay)
 
@@ -173,7 +174,7 @@ class KardexClientProtocol(ReconnectingTCPClientProtocol):
         _logger.info("RECV %s", data)
         self.buffer += data
         if b"\r\n" in self.buffer:
-            msg, sep, rem = self.buffer.partition(b"\r\n")
+            msg, _sep, rem = self.buffer.partition(b"\r\n")
             self.buffer = rem
             msg = msg.decode("iso-8859-1", "replace").strip()
             if msg.startswith("0|ping"):
@@ -190,10 +191,6 @@ class KardexClientProtocol(ReconnectingTCPClientProtocol):
         _logger.error("Kardex client: failed to open connection: %s", exc)
         super().connection_failed(exc)
 
-    def stop_trying(self):  # pylint: disable=missing-return
-        super().stop_trying()
-        self._loop.stop()
-
     async def notify_odoo(self, msg):
         url = self.args.odoo_url + "/vertical-lift"
         async with aiohttp.ClientSession() as session:
@@ -203,25 +200,24 @@ class KardexClientProtocol(ReconnectingTCPClientProtocol):
                 _logger.info("Reponse from Odoo: %s %s", resp.status, resp_text)
 
 
-def main(args, ssl_context=None):
+async def main(args, ssl_context=None):
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s - %(levelname)s - %(message)s",
     )
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     if args.debug:
         loop.set_debug(True)
 
-    queue = asyncio.Queue(loop=loop)
+    queue = asyncio.Queue()
     # create the main server
-    coro = loop.create_server(
+    server = await loop.create_server(
         lambda: KardexProxyProtocol(queue, loop, args),
         host=args.host,
         port=args.port,
     )
-    loop.run_until_complete(coro)
 
     # create the connection to the JMIF client
     if args.kardex_use_tls:
@@ -237,10 +233,14 @@ def main(args, ssl_context=None):
         port=args.kardex_port,
         ssl=ssl_context,
     )
-    client.connect()
-    loop.create_task(client.keepalive())
-    loop.create_task(client.process_queue())
-    loop.run_forever()
+    async with server:
+        client.connect()
+        try:
+            await asyncio.gather(client.keepalive(), client.process_queue())
+        finally:
+            client.stop_trying()
+            if client.transport is not None:
+                client.transport.close()
 
 
 def make_parser():
@@ -251,14 +251,14 @@ def make_parser():
     odoo_db = os.environ.get("ODOO_DB", "odoodb")
     kardex_host = os.environ.get("KARDEX_HOST", "kardex")
     kardex_port = int(os.environ.get("KARDEX_PORT", "9600"))
-    kardex_use_tls = (
-        False
-        if os.environ.get("KARDEX_TLS", "") in ("", "0", "false", "False", "FALSE")
-        else True
+    kardex_use_tls = os.environ.get("KARDEX_TLS", "") not in (
+        "",
+        "0",
+        "false",
+        "False",
+        "FALSE",
     )
-    debug = (
-        True if os.environ.get("DEBUG", "") in ("1", "true", "True", "TRUE") else False
-    )
+    debug = os.environ.get("DEBUG", "") in ("1", "true", "True", "TRUE")
     parser = argparse.ArgumentParser()
     arguments = [
         ("--host", listen_address, str),
@@ -267,7 +267,7 @@ def make_parser():
         ("--odoo-db", odoo_db, str),
         ("--secret", secret, str),
         ("--kardex-host", kardex_host, str),
-        ("--kardex-port", kardex_port, str),
+        ("--kardex-port", kardex_port, int),
         ("--kardex-use-tls", kardex_use_tls, bool),
         ("--debug", debug, bool),
     ]
@@ -279,5 +279,5 @@ def make_parser():
 if __name__ == "__main__":
     parser = make_parser()
     args = parser.parse_args()
-    res = main(args)
+    res = asyncio.run(main(args))
     sys.exit(res)

@@ -30,17 +30,17 @@ class KardexProxyProtocol(asyncio.Protocol):
 
     def eof_received(self):
         _logger.info("Proxy: received EOF")
-        if self.buffer[-1] != b"\n":
+        if not self.buffer.endswith(b"\n"):
             # bad format -> close
             self.transport.close()
+            return
         data = (
             self.buffer.replace(b"\r\n", b"\n")
             .replace(b"\n", b"\r\n")
             .decode("iso-8859-1", "replace")
         )
-        task = self.loop.create_task(self.queue.put(data))
+        self.loop.create_task(self.queue.put(data))
         self.buffer = b""
-        print("toto", task)
 
     def connection_lost(self, exc):
         self.transport = None
@@ -54,6 +54,7 @@ class KardexClientProtocol(asyncio.Protocol):
         self.queue = queue
         self.transport = None
         self.buffer = b""
+        self.disconnected = asyncio.Event()
 
     def connection_made(self, transport):
         self.transport = transport
@@ -62,7 +63,7 @@ class KardexClientProtocol(asyncio.Protocol):
     async def keepalive(self):
         while True:
             t = int(time.time())
-            msg = "61|ping%d|SH1-1|0|0||||||||\r\n" % t
+            msg = f"61|ping{t}|SH1-1|0|0||||||||\r\n"
             await self.send_message(msg)
             await asyncio.sleep(5)
 
@@ -82,25 +83,34 @@ class KardexClientProtocol(asyncio.Protocol):
         self.buffer += data
 
     def connection_lost(self, exc):
-        self.loop.stop()
+        self.disconnected.set()
+
+
+async def main():
+    _logger.info("starting")
+    loop = asyncio.get_running_loop()
+    loop.set_debug(True)
+    queue = asyncio.Queue()
+    server = await loop.create_server(
+        lambda: KardexProxyProtocol(loop, queue), port=3000, family=socket.AF_INET
+    )
+    async with server:
+        transport, client = await loop.create_connection(
+            lambda: KardexClientProtocol(loop, queue), "localhost", 9600
+        )
+        _logger.info("connected: %s", transport)
+        tasks = [
+            asyncio.create_task(client.keepalive()),
+            asyncio.create_task(client.process_queue()),
+        ]
+        try:
+            await client.disconnected.wait()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            transport.close()
 
 
 if __name__ == "__main__":
-    _logger.info("starting")
-    loop = asyncio.get_event_loop()
-    loop.set_debug(1)
-    queue = asyncio.Queue(loop=loop)
-    coro = loop.create_server(
-        lambda: KardexProxyProtocol(loop, queue), port=3000, family=socket.AF_INET
-    )
-    server = loop.run_until_complete(coro)
-    coro = loop.create_connection(
-        lambda: KardexClientProtocol(loop, queue), "localhost", 9600
-    )
-    transport, client = loop.run_until_complete(coro)
-    print(f"{transport}")
-    loop.create_task(client.keepalive())
-    loop.create_task(client.process_queue())
-    _logger.info("run loop")
-    loop.run_forever()
-    loop.close()
+    asyncio.run(main())

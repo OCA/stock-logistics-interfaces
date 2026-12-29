@@ -49,6 +49,7 @@ class VerticalLiftShuttle(models.Model):
         return mapping.get(self.mode, ping)
 
     def _hardware_kardex_prepare_release_payload(self):
+        self.ensure_one()
         subst = {
             "code": self._kardex_shuttle_code(),
             "hostId": self.env["ir.sequence"].next_by_code("vertical.lift.command"),
@@ -88,32 +89,46 @@ class VerticalLiftShuttle(models.Model):
         """
         if self.hardware == "kardex":
             payload = self._hardware_kardex_prepare_release_payload()
-            _logger.debug("Sending to kardex (release): {}", payload)
+            _logger.debug("Sending to kardex (release): %r", payload)
         else:
             payload = super()._hardware_vertical_lift_release_tray_payload()
         return payload
 
+    def _prepare_vertical_lift_command_values(self, payload):
+        self.ensure_one()
+        if self.hardware == "kardex":
+            # JMIF uses Latin-1 on the wire; the base command log expects UTF-8.
+            # Only transcode the copy passed to the logger, not the wire payload.
+            payload = payload.decode("iso-8859-1").encode("utf-8")
+        return super()._prepare_vertical_lift_command_values(payload)
+
     def _check_server_response(self, command):
-        response = command.answer
-        code, sep, remaining = response.partition("|")
-        code = int(code)
+        self.ensure_one()
+        if self.hardware != "kardex":
+            return super()._check_server_response(command)
+        code = (command.answer or "").partition("|")[0]
+        try:
+            code = int(code)
+        except ValueError:
+            command.error = self.env._("Invalid Kardex response status")
+            return False
         if code == 0:
             return True
         elif 1 <= code <= 99:
-            command.error = "interface error %d" % code
+            command.error = f"interface error {code}"
             return False
         elif code in JMIF_STATUS and code < 200:
-            command.error = "%d: %s" % (code, JMIF_STATUS[code])
+            command.error = f"{code}: {JMIF_STATUS[code]}"
             return False
         elif code in JMIF_STATUS and code < 300:
-            command.error = "%d: %s" % (code, JMIF_STATUS[code])
+            command.error = f"{code}: {JMIF_STATUS[code]}"
             return True
         elif code in JMIF_STATUS:
-            command.error = "%d: %s" % (code, JMIF_STATUS[code])
+            command.error = f"{code}: {JMIF_STATUS[code]}"
         elif 501 <= code <= 999:
-            command.error = "%d: %s" % (code, "MM260 Error")
+            command.error = f"{code}: MM260 Error"
         elif 1000 <= code <= 32767:
-            command.error = "%d: %s" % (code, "C2000TCP/C3000CGI machine error")
+            command.error = f"{code}: C2000TCP/C3000CGI machine error"
         elif 0xFF0 <= code == 0xFFF:
             command.error = "{:x}: {}".format(
                 code, "C3000CGI machine error (global short)"

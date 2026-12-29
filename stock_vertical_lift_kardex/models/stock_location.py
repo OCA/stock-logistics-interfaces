@@ -3,7 +3,7 @@
 
 import logging
 
-from odoo import _, exceptions, models
+from odoo import exceptions, models
 
 _logger = logging.getLogger(__name__)
 
@@ -12,10 +12,13 @@ class StockLocation(models.Model):
     _inherit = "stock.location"
 
     def _hardware_kardex_prepare_fetch_payload(self, cell_location=None):
-        if self.level is False:
+        self.ensure_one()
+        if not self.level:
             raise exceptions.UserError(
-                _("Shuttle tray %s has no level. " "Please fix the configuration")
-                % self.display_name
+                self.env._(
+                    "Shuttle tray %(tray)s has no level. Please fix the configuration",
+                    tray=self.display_name,
+                )
             )
         shuttle = self.vertical_lift_shuttle_id
         if cell_location:
@@ -91,7 +94,7 @@ class StockLocation(models.Model):
             payload = self._hardware_kardex_prepare_fetch_payload(
                 cell_location=cell_location
             )
-            _logger.debug("Sending to kardex (fetch): {}", payload)
+            _logger.debug("Sending to kardex (fetch): %r", payload)
         else:
             payload = super()._hardware_vertical_lift_fetch_tray_payload(
                 cell_location=cell_location
